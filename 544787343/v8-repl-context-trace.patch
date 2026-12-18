@@ -1,0 +1,254 @@
+diff --git a/src/runtime/runtime-trace.cc b/src/runtime/runtime-trace.cc
+index 1e3f6ed35914443413a070ceb24dd1010d1ab2c9..7629846348aa66e9b7ebbb86f31a08207eff8680 100644
+--- a/src/runtime/runtime-trace.cc
++++ b/src/runtime/runtime-trace.cc
+@@ -14,6 +14,10 @@
+ #include "src/interpreter/bytecodes.h"
+ #include "src/interpreter/interpreter.h"
+ #include "src/logging/counters.h"
++#include "src/objects/contexts-inl.h"
++#include "src/objects/js-function-inl.h"
++#include "src/objects/scope-info-inl.h"
++#include "src/objects/script-inl.h"
+ #include "src/runtime/runtime-utils.h"
+ #include "src/snapshot/snapshot.h"
+ #ifdef V8_DUMPLING
+@@ -110,6 +114,172 @@ void PrintRegisters(UnoptimizedJSFrame* frame, std::ostream& os, bool is_input,
+   }
+ }
+ 
++// Trace REPL scripts (including functions created in them) at the existing
++// bytecode entry/exit hooks. In a V8_TRACE_UNOPTIMIZED build this diagnostic is
++// enabled for interpreted REPL code even without --trace-ignition.
++bool ShouldPrintReplContexts(UnoptimizedJSFrame* frame) {
++  if (!frame->is_interpreted()) return false;
++  Tagged<Object> script = frame->function()->shared()->script();
++  return IsScript(script) && Cast<Script>(script)->is_repl_mode();
++}
++
++const char* ReplContextKind(Tagged<Context> context) {
++  switch (context->map()->instance_type()) {
++    case NATIVE_CONTEXT_TYPE:
++      return "NativeContext";
++    case SCRIPT_CONTEXT_TYPE:
++      return "ScriptContext";
++    case FUNCTION_CONTEXT_TYPE:
++      return "FunctionContext";
++    case BLOCK_CONTEXT_TYPE:
++      return "BlockContext";
++    case EVAL_CONTEXT_TYPE:
++      return "EvalContext";
++    case CATCH_CONTEXT_TYPE:
++      return "CatchContext";
++    case WITH_CONTEXT_TYPE:
++      return "WithContext";
++    case MODULE_CONTEXT_TYPE:
++      return "ModuleContext";
++    case DEBUG_EVALUATE_CONTEXT_TYPE:
++      return "DebugEvaluateContext";
++    case AWAIT_CONTEXT_TYPE:
++      return "AwaitContext";
++    default:
++      return "Context";
++  }
++}
++
++void PrintReplContextNode(std::ostream& os, Tagged<Context> context,
++                          const DisallowGarbageCollection& no_gc) {
++  os << reinterpret_cast<const void*>(context.ptr()) << " ["
++     << ReplContextKind(context) << "] previous=";
++  ShortPrint(context->unchecked_previous(), os);
++  os << '\n';
++
++  // NativeContext's built-in fields are not lexical variable slots.
++  if (IsNativeContext(context)) return;
++  Tagged<ScopeInfo> scope_info = context->scope_info();
++  if (scope_info->HasContextExtensionSlot()) {
++    os << "        extension=";
++    ShortPrint(context->extension(), os);
++    os << '\n';
++  }
++  for (auto local : ScopeInfo::IterateLocalNames(scope_info, no_gc)) {
++    const int slot = scope_info->ContextHeaderLength() + local->index();
++    os << "        slot[" << slot << "] name=";
++    ShortPrint(local->name(), os);
++    os << " raw=";
++    if (slot >= 0 && slot < context->length()) {
++      // Read the stored object directly: preserve holes and ContextCells rather
++      // than performing a JavaScript lookup or converting the value.
++      ShortPrint(context->elements()[slot].Relaxed_Load(), os);
++    } else {
++      os << "<outside context>";
++    }
++    os << '\n';
++  }
++}
++
++void PrintReplContextChain(std::ostream& os, const char* label,
++                           Tagged<Context> context,
++                           const DisallowGarbageCollection& no_gc) {
++  os << "    " << label << " previous-chain:\n";
++  // Bound diagnostic traversal so a malformed link cannot hang the process.
++  constexpr int kMaxContextDepth = 64;
++  for (int depth = 0; depth < kMaxContextDepth; ++depth) {
++    os << "      depth=" << depth << " context=";
++    PrintReplContextNode(os, context, no_gc);
++    Tagged<Object> previous = context->unchecked_previous();
++    if (!IsContext(previous)) {
++      os << "      chain-end=";
++      ShortPrint(previous, os);
++      os << '\n';
++      return;
++    }
++    context = Cast<Context>(previous);
++  }
++  os << "      <chain truncated after " << kMaxContextDepth << " contexts>\n";
++}
++
++void PrintReplContextValue(std::ostream& os, const char* label,
++                           Tagged<Object> value,
++                           const DisallowGarbageCollection& no_gc) {
++  if (IsContext(value)) {
++    PrintReplContextChain(os, label, Cast<Context>(value), no_gc);
++  }
++}
++
++void PrintReplContextSnapshot(
++    UnoptimizedJSFrame* frame, std::ostream& os, bool is_input,
++    interpreter::BytecodeArrayIterator& bytecode_iterator,
++    Tagged<Object> accumulator) {
++  DisallowGarbageCollection no_gc;
++  os << "  [repl-context] " << (is_input ? "BEFORE" : "AFTER")
++     << " script_id=" << frame->script()->id()
++     << " function=" << reinterpret_cast<const void*>(frame->function().ptr())
++     << " bytecode_offset=" << bytecode_iterator.current_offset() << " : ";
++  bytecode_iterator.PrintCurrentBytecodeTo(os);
++  os << '\n';
++
++  // This is the live frame's current-context slot, not the function's captured
++  // context or a chain reconstructed from ScopeInfo.
++  Tagged<Object> current = frame->context();
++  PrintReplContextValue(os, "current", current, no_gc);
++  if (IsContext(current)) {
++    Tagged<NativeContext> native_context =
++        Cast<Context>(current)->native_context();
++    Tagged<ScriptContextTable> table = native_context->script_context_table();
++    os << "    native=" << reinterpret_cast<const void*>(native_context.ptr())
++       << " ScriptContextTable=" << reinterpret_cast<const void*>(table.ptr())
++       << " (table entries, not previous-chain edges):\n";
++    const uint32_t length = table->length(kAcquireLoad).value();
++    for (uint32_t index = 0; index < length; ++index) {
++      os << "      table[" << index << "] context=";
++      PrintReplContextNode(os, table->get(index), no_gc);
++    }
++  }
++
++  const interpreter::Bytecode bytecode = bytecode_iterator.current_bytecode();
++  // Create*Context returns a new context in the accumulator before PushContext
++  // installs it. Show this separate chain at the bytecode that produced it.
++  if ((is_input && interpreter::Bytecodes::ReadsAccumulator(bytecode)) ||
++      (!is_input &&
++       interpreter::Bytecodes::WritesOrClobbersAccumulator(bytecode))) {
++    PrintReplContextValue(os, "accumulator", accumulator, no_gc);
++  }
++
++  // Show saved/restored contexts in Mov, PushContext, PopContext and Star
++  // operands without treating those register references as previous links.
++  const int operand_count =
++      interpreter::Bytecodes::NumberOfOperands(bytecode);
++  for (int operand_index = 0; operand_index < operand_count; ++operand_index) {
++    const interpreter::OperandType operand_type =
++        interpreter::Bytecodes::GetOperandType(bytecode, operand_index);
++    const bool should_print =
++        is_input
++            ? interpreter::Bytecodes::IsRegisterInputOperandType(operand_type)
++            : interpreter::Bytecodes::IsRegisterOutputOperandType(operand_type);
++    if (!should_print) continue;
++    const interpreter::Register first =
++        bytecode_iterator.GetRegisterOperand(operand_index);
++    const int count =
++        bytecode_iterator.GetRegisterOperandRange(operand_index);
++    for (int index = first.index(); index < first.index() + count; ++index) {
++      PrintReplContextValue(
++          os, interpreter::Register(index).ToString().c_str(),
++          frame->ReadInterpreterRegister(index), no_gc);
++    }
++  }
++  if (!is_input && interpreter::Bytecodes::IsShortStar(bytecode)) {
++    const interpreter::Register reg =
++        interpreter::Register::FromShortStar(bytecode);
++    PrintReplContextValue(os, reg.ToString().c_str(),
++                          frame->ReadInterpreterRegister(reg.index()), no_gc);
++  }
++  os << "  [/repl-context]\n";
++}
++
+ #endif  // V8_TRACE_UNOPTIMIZED
+ 
+ }  // namespace
+@@ -117,18 +287,13 @@ void PrintRegisters(UnoptimizedJSFrame* frame, std::ostream& os, bool is_input,
+ #ifdef V8_TRACE_UNOPTIMIZED
+ 
+ RUNTIME_FUNCTION(Runtime_TraceUnoptimizedBytecodeEntry) {
+-  if (!v8_flags.trace_ignition && !v8_flags.trace_baseline_exec) {
+-    return ReadOnlyRoots(isolate).undefined_value();
+-  }
+-
+   JavaScriptStackFrameIterator frame_iterator(isolate);
+   UnoptimizedJSFrame* frame =
+       reinterpret_cast<UnoptimizedJSFrame*>(frame_iterator.frame());
+-
+-  if (frame->is_interpreted() && !v8_flags.trace_ignition) {
+-    return ReadOnlyRoots(isolate).undefined_value();
+-  }
+-  if (frame->is_baseline() && !v8_flags.trace_baseline_exec) {
++  const bool print_repl_contexts = ShouldPrintReplContexts(frame);
++  if (!print_repl_contexts &&
++      !((frame->is_interpreted() && v8_flags.trace_ignition) ||
++        (frame->is_baseline() && v8_flags.trace_baseline_exec))) {
+     return ReadOnlyRoots(isolate).undefined_value();
+   }
+ 
+@@ -158,6 +323,9 @@ RUNTIME_FUNCTION(Runtime_TraceUnoptimizedBytecodeEntry) {
+     os << std::endl;
+     // Print all input registers and accumulator.
+     PrintRegisters(frame, os, true, bytecode_iterator, accumulator);
++    if (print_repl_contexts) {
++      PrintReplContextSnapshot(frame, os, true, bytecode_iterator, *accumulator);
++    }
+ 
+     os << std::flush;
+   }
+@@ -165,18 +333,13 @@ RUNTIME_FUNCTION(Runtime_TraceUnoptimizedBytecodeEntry) {
+ }
+ 
+ RUNTIME_FUNCTION(Runtime_TraceUnoptimizedBytecodeExit) {
+-  if (!v8_flags.trace_ignition && !v8_flags.trace_baseline_exec) {
+-    return ReadOnlyRoots(isolate).undefined_value();
+-  }
+-
+   JavaScriptStackFrameIterator frame_iterator(isolate);
+   UnoptimizedJSFrame* frame =
+       reinterpret_cast<UnoptimizedJSFrame*>(frame_iterator.frame());
+-
+-  if (frame->is_interpreted() && !v8_flags.trace_ignition) {
+-    return ReadOnlyRoots(isolate).undefined_value();
+-  }
+-  if (frame->is_baseline() && !v8_flags.trace_baseline_exec) {
++  const bool print_repl_contexts = ShouldPrintReplContexts(frame);
++  if (!print_repl_contexts &&
++      !((frame->is_interpreted() && v8_flags.trace_ignition) ||
++        (frame->is_baseline() && v8_flags.trace_baseline_exec))) {
+     return ReadOnlyRoots(isolate).undefined_value();
+   }
+ 
+@@ -199,6 +362,9 @@ RUNTIME_FUNCTION(Runtime_TraceUnoptimizedBytecodeExit) {
+ 
+     // Print all output registers and accumulator.
+     PrintRegisters(frame, os, false, bytecode_iterator, accumulator);
++    if (print_repl_contexts) {
++      PrintReplContextSnapshot(frame, os, false, bytecode_iterator, *accumulator);
++    }
+     os << std::flush;
+   }
+   return ReadOnlyRoots(isolate).undefined_value();
